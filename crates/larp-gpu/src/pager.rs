@@ -166,22 +166,20 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 }
 
 /// The pool budget to lower the title's to: the launch's own where it asked
-/// for one, else — on a card whose dedicated memory is under 10 GiB — a
-/// third of the smaller of that and the process's current card budget,
-/// else none (the title's stands). The classification is by the adapter's
-/// physical memory, not the process budget (which moves with other
-/// processes and `--card-budget`): a large card under pressure is not a
-/// small card. The title's budgets are sized for a console's memory and
-/// it asks the system nothing, so on an 8 GB card the unasked-for budget
-/// streams past what the card can hold beside the title's other memory
-/// and the layer's own heaps; a third leaves that memory its room while
-/// staying near the 2500 MB the setup guide recommends there.
+/// for one, else — on a discrete card whose dedicated memory is under 10 GiB,
+/// or on a UMA system whose unified pool is at most 18 GiB (e.g. a 16 GiB
+/// ASRock BC-250 sharing one GDDR6 pool across OS, CPU, and GPU) — a third of
+/// the smaller of that and the process's current card budget, else none (the
+/// title's stands). The classification is by the adapter's physical memory,
+/// not the process budget (which moves with other processes and
+/// `--card-budget`): a large card under pressure is not a small card.
 /// [`lower_budget`] still only ever lowers.
-fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
+fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64, uma: bool) -> u64 {
     if asked != 0 {
         return asked;
     }
-    if physical == 0 || physical >= (10 << 30) {
+    let gate = if uma { 18 << 30 } else { 10 << 30 };
+    if physical == 0 || (uma && physical > gate) || (!uma && physical >= gate) {
         return 0;
     }
     (process_budget.min(physical) / 3) & !0xFFFF
@@ -206,8 +204,9 @@ fn budget_from(from: u8) -> &'static str {
 /// The budget the launch asked for (`larp run --stream-budget`) takes
 /// the place of the title's, with the category budgets lowered in its
 /// ratio. Where the launch asked for none and the adapter's dedicated
-/// memory is under 10 GiB, a third of the smaller of that and the
-/// process's card budget is asked for instead ([`auto_stream_budget`]).
+/// memory is under 10 GiB (or a UMA pool is at most 18 GiB), a third of the
+/// smaller of that and the process's card budget is asked for instead
+/// ([`auto_stream_budget`]).
 ///
 /// The title's budgets are constants its graphics init sets by the console
 /// it sees (`xmem_set_stream_budgets`: the pool's and one for each
@@ -230,9 +229,9 @@ fn lower_budget() {
     let asked = ASKED.load(Relaxed) & !0xFFFF;
     let from = if asked != 0 { BUDGET_ASKED } else { BUDGET_AUTO };
     let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
-    let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
+    let (physical, uma) = crate::host::host().map_or((0, false), |h| (h.adapter_memory(), h.is_uma()));
     let process = crate::cardmem::figures().map_or(0, |f| f.budget);
-    let asked = auto_stream_budget(asked, process, physical);
+    let asked = auto_stream_budget(asked, process, physical, uma);
     if asked == 0 {
         return;
     }
@@ -1267,22 +1266,28 @@ mod tests {
     fn auto_stream_budget_only_lowers_small_cards_without_an_asked_budget() {
         const MIB: u64 = 1 << 20;
         // An asked-for budget always stands, whatever the card.
-        assert_eq!(auto_stream_budget(2000 * MIB, 8 << 30, 8 << 30), 2000 * MIB);
-        assert_eq!(auto_stream_budget(2000 * MIB, 16 << 30, 16 << 30), 2000 * MIB);
-        // No ask: a third of the smaller of process budget and the adapter's
-        // physical memory, gated on the physical size being under 10 GiB.
-        assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30), ((8 << 30) / 3) & !0xFFFF);
-        assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), 2 << 30);
-        // A larger adapter whose process budget currently sits below the
+        assert_eq!(auto_stream_budget(2000 * MIB, 8 << 30, 8 << 30, false), 2000 * MIB);
+        assert_eq!(auto_stream_budget(2000 * MIB, 16 << 30, 16 << 30, false), 2000 * MIB);
+        assert_eq!(auto_stream_budget(2000 * MIB, 10 << 30, 16 << 30, true), 2000 * MIB);
+        // No ask on discrete GPUs: a third of the smaller of process budget and
+        // the adapter's physical memory, gated on the physical size being under 10 GiB.
+        assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30, false), ((8 << 30) / 3) & !0xFFFF);
+        assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30, false), 2 << 30);
+        // A larger discrete adapter whose process budget currently sits below the
         // gate (pressure, or a low --card-budget) is not a small card.
-        assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30), 0);
-        assert_eq!(auto_stream_budget(0, 4 << 30, 16 << 30), 0);
-        // At and above the physical gate, and with either figure unknown,
+        assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30, false), 0);
+        assert_eq!(auto_stream_budget(0, 4 << 30, 16 << 30, false), 0);
+        // At and above the discrete physical gate, and with either figure unknown,
         // nothing is asked for.
-        assert_eq!(auto_stream_budget(0, 10 << 30, 10 << 30), 0);
-        assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30), 0);
-        assert_eq!(auto_stream_budget(0, 0, 0), 0);
-        assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
+        assert_eq!(auto_stream_budget(0, 10 << 30, 10 << 30, false), 0);
+        assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30, false), 0);
+        assert_eq!(auto_stream_budget(0, 0, 0, false), 0);
+        assert_eq!(auto_stream_budget(0, 8 << 30, 0, false), 0);
+        // On a 16 GiB UMA board (ASRock BC-250), OS + CPU + GPU share one pool,
+        // so streaming scales to a third of the unified budget (~3 GiB).
+        assert_eq!(auto_stream_budget(0, 9 << 30, 16 << 30, true), 3 << 30);
+        // Larger UMA machines (> 18 GiB, e.g. 32 GiB APUs) keep the title's own budget.
+        assert_eq!(auto_stream_budget(0, 24 << 30, 32 << 30, true), 0);
     }
 
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {
