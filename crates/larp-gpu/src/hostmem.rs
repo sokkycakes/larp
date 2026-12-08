@@ -149,13 +149,23 @@ pub(crate) enum Place {
     Pc = 1,
 }
 
-/// Where a heap of `heap`'s properties lies.
-pub(crate) fn place_of(heap: &D3D12_HEAP_PROPERTIES) -> Place {
+/// Where a heap of `heap`'s properties lies: on UMA every heap resides in the
+/// single unified pool (`Place::Card`); on discrete GPUs L0 heaps lie in PC RAM.
+pub(crate) fn place_of_for(heap: &D3D12_HEAP_PROPERTIES, uma: bool) -> Place {
+    if uma {
+        return Place::Card;
+    }
     match heap.Type {
         D3D12_HEAP_TYPE_DEFAULT | D3D12_HEAP_TYPE_GPU_UPLOAD => Place::Card,
         D3D12_HEAP_TYPE_CUSTOM if heap.MemoryPoolPreference == D3D12_MEMORY_POOL_L1 => Place::Card,
         _ => Place::Pc,
     }
+}
+
+/// Where a heap of `heap`'s properties lies.
+pub(crate) fn place_of(heap: &D3D12_HEAP_PROPERTIES) -> Place {
+    let uma = crate::host::host_if_initialized().is_some_and(|h| h.is_uma());
+    place_of_for(heap, uma)
 }
 
 /// Bytes alive by pool and place: committed resources, heaps used whole,
@@ -383,21 +393,27 @@ pub(crate) fn second() {
     if !tracing::enabled!(tracing::Level::DEBUG) { return; }
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
-    let groups = crate::host::host_if_initialized().and_then(|h| h.video_memory_groups());
-    let over = groups.is_some_and(|[own, _]| own[1] > own[0]);
+    let host = crate::host::host_if_initialized();
+    let groups = host.and_then(|h| h.video_memory_groups());
+    let uma = host.is_some_and(|h| h.is_uma());
+    let over = if uma {
+        crate::cardmem::figures().is_some_and(|f| f.used > f.budget)
+    } else {
+        groups.is_some_and(|[own, _]| own[1] > own[0])
+    };
     let was_over = OVER.swap(over, Ordering::Relaxed);
     let passed = over && !was_over;
     if !passed && now < WRITTEN.load(Ordering::Relaxed) + EVERY.as_millis() as u64 {
         return;
     }
     WRITTEN.store(now, Ordering::Relaxed);
-    line(groups, passed);
+    line(groups, uma, passed);
 }
 
 /// The account's line. The kept mip textures' bytes in it are read under
 /// the mip handles' lock (`crate::mips::kept_bytes`): once a line, not by
 /// the panel.
-fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
+fn line(groups: Option<[[u64; 4]; 2]>, uma: bool, passed: bool) {
     let mb = |b: u64| b >> 20;
     let a = now();
     let kept = crate::mips::kept_bytes();
@@ -418,15 +434,17 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
     let system = groups.map_or_else(
         || "the system reports no figures".to_owned(),
         |[own, shared]| {
+            let system_used = if uma { own[1].saturating_add(shared[1]) } else { own[1] };
             format!(
                 "the system's count: the card's own memory in use {} of a budget of {}, the PC's shared with the card in \
-                 use {} of {}; on the card and in no pool (the runtime's and the driver's, DLSS's, the swap chain, \
+                 use {} of {}; {} and in no pool (the runtime's and the driver's, DLSS's, the swap chain, \
                  pipelines, descriptor heaps): {}",
                 mb(own[1]),
                 mb(own[0]),
                 mb(shared[1]),
                 mb(shared[0]),
-                (own[1] as i64 - card as i64) / (1 << 20)
+                if uma { "in unified memory" } else { "on the card" },
+                (system_used as i64 - card as i64) / (1 << 20)
             )
         },
     );
@@ -467,4 +485,31 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
         },
         crate::cardmem::line(&a, kept)
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uma_accounts_every_heap_type_in_the_unified_pool() {
+        let default = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let upload = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+        let readback = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let shared = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        };
+
+        assert_eq!(place_of_for(&default, false), Place::Card);
+        assert_eq!(place_of_for(&upload, false), Place::Pc);
+        assert_eq!(place_of_for(&readback, false), Place::Pc);
+        assert_eq!(place_of_for(&shared, false), Place::Pc);
+
+        for props in [default, upload, readback, shared] {
+            assert_eq!(place_of_for(&props, true), Place::Card);
+        }
+    }
 }

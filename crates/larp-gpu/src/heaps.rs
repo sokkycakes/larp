@@ -60,8 +60,22 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// committed, as before).
 const HEAP: u64 = 128 << 20;
 const MOST: u64 = 32 << 20;
+/// Smaller heap sizing on UMA architectures (e.g. 16 GB ASRock BC-250), where
+/// keeping four 128 MiB spare heaps across pools would pin 512 MiB of the
+/// shared GDDR6 pool.
+const HEAP_UMA: u64 = 32 << 20;
+const MOST_UMA: u64 = 16 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
+
+/// `(heap_size, max_placed_buffer_size)` for the host architecture.
+const fn heap_sizing(uma: bool) -> (u64, u64) {
+    if uma { (HEAP_UMA, MOST_UMA) } else { (HEAP, MOST) }
+}
+
+fn current_uma() -> bool {
+    crate::host::host_if_initialized().is_some_and(|h| h.is_uma())
+}
 
 /// Where a buffer's memory is and how it is reached.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -80,13 +94,15 @@ pub(crate) enum Kind {
 
 impl Kind {
     /// Where its heaps lie, for `crate::hostmem`.
-    fn place(self) -> crate::hostmem::Place {
-        if self == Kind::Card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
+    fn place(self, uma: bool) -> crate::hostmem::Place {
+        if self == Kind::Card || uma { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
     }
 }
 
 struct Heap {
     heap: ID3D12Heap,
+    size: u64,
+    place: crate::hostmem::Place,
     /// Free pieces: offset to length, none touching another.
     free: BTreeMap<u64, u64>,
     /// Their bytes.
@@ -95,7 +111,7 @@ struct Heap {
 
 impl Heap {
     fn empty(&self) -> bool {
-        self.free_bytes == HEAP
+        self.free_bytes == self.size
     }
 }
 
@@ -138,7 +154,7 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 /// releases it before. Two takes short of room at once make a heap each; one
 /// that empties goes by the rule for empty heaps, as any other.
 #[track_caller]
-fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
+fn take(device: &ID3D12Device, kind: Kind, len: u64, uma: bool) -> Option<(ID3D12Heap, usize, u64)> {
     {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
@@ -166,8 +182,10 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             return None;
         }
     }
+    let (heap_size, _) = heap_sizing(uma);
+    let place = kind.place(uma);
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: heap_size,
         Properties: match kind {
             Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
@@ -194,8 +212,8 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         return None;
     };
-    crate::made::at("heap of placed buffers", HEAP);
-    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    crate::made::at("heap of placed buffers", heap_size);
+    crate::hostmem::heap_of_pieces(place, heap_size);
     crate::residency::set_heap(
         device,
         &heap,
@@ -203,10 +221,10 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     );
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let mut free = BTreeMap::new();
-    if HEAP > len {
-        free.insert(len, HEAP - len);
+    if heap_size > len {
+        free.insert(len, heap_size - len);
     }
-    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len };
+    let made = Heap { heap: heap.clone(), size: heap_size, place, free, free_bytes: heap_size - len };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     let number = match pool.heaps.iter().position(Option::is_none) {
@@ -258,8 +276,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
     };
     // Dropped outside the lock: the host's release of the heap.
     if let Some(h) = released {
-        let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-        crate::hostmem::heap_of_pieces_gone(place, HEAP);
+        crate::hostmem::heap_of_pieces_gone(h.place, h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
@@ -274,6 +291,7 @@ struct Piece {
     methods: &'static Methods,
     refs: AtomicU32,
     pool: crate::hostmem::Pool,
+    place: crate::hostmem::Place,
     kind: Kind,
     heap: usize,
     at: u64,
@@ -320,7 +338,7 @@ impl Piece {
         if left == 0 {
             // SAFETY: the last reference: made by `Box::into_raw` in `buffer`.
             let piece = unsafe { Box::from_raw(this.cast::<Piece>()) };
-            crate::hostmem::piece_back(piece.pool, piece.kind.place(), piece.len);
+            crate::hostmem::piece_back(piece.pool, piece.place, piece.len);
             give(piece.kind as usize, piece.heap, piece.at, piece.len);
         }
         left
@@ -340,11 +358,14 @@ pub(crate) fn buffer(
     state: D3D12_RESOURCE_STATES,
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
+    let uma = current_uma();
+    let (_, most) = heap_sizing(uma);
     let len = size.max(1).next_multiple_of(STEP);
-    if len > MOST {
+    if len > most {
         return None;
     }
-    let (heap, number, at) = take(device, kind, len)?;
+    let place = kind.place(uma);
+    let (heap, number, at) = take(device, kind, len, uma)?;
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size.max(1),
@@ -376,6 +397,7 @@ pub(crate) fn buffer(
         methods: &METHODS,
         refs: AtomicU32::new(1),
         pool,
+        place,
         kind,
         heap: number,
         at,
@@ -394,7 +416,7 @@ pub(crate) fn buffer(
         COUNT[2].fetch_add(1, Ordering::Relaxed);
     }
     // Counted while taken; a lost piece stays counted, as it stays taken.
-    crate::hostmem::piece(pool, kind.place(), len);
+    crate::hostmem::piece(pool, place, len);
     COUNT[0].fetch_add(1, Ordering::Relaxed);
     Some(buffer)
 }
@@ -413,6 +435,7 @@ pub(crate) struct Tiles {
     at: u64,
     len: u64,
     kind: Kind,
+    place: crate::hostmem::Place,
     pool: crate::hostmem::Pool,
 }
 
@@ -435,7 +458,7 @@ impl Tiles {
 
 impl Drop for Tiles {
     fn drop(&mut self) {
-        crate::hostmem::piece_back(self.pool, self.kind.place(), self.len);
+        crate::hostmem::piece_back(self.pool, self.place, self.len);
         put_back(self.kind as usize, self.number, self.at, self.len);
     }
 }
@@ -444,12 +467,15 @@ impl Drop for Tiles {
 /// of a heap of `kind` for `pool`, with no buffer in it; `None` where it is larger or no heap
 /// has room and none can be made.
 pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Option<Tiles> {
-    if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
+    let uma = current_uma();
+    let (_, most) = heap_sizing(uma);
+    if len == 0 || !len.is_multiple_of(STEP) || len > most {
         return None;
     }
-    let (heap, number, at) = take(device, kind, len)?;
-    crate::hostmem::piece(pool, kind.place(), len);
-    Some(Tiles { heap, number, at, len, kind, pool })
+    let place = kind.place(uma);
+    let (heap, number, at) = take(device, kind, len, uma)?;
+    crate::hostmem::piece(pool, place, len);
+    Some(Tiles { heap, number, at, len, kind, place, pool })
 }
 
 /// For the line of `crate::made`: buffers placed and given back since the
@@ -463,4 +489,27 @@ pub(crate) fn counts() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heap_sizing_uses_smaller_heaps_on_uma() {
+        assert_eq!(heap_sizing(false), (128 << 20, 32 << 20));
+        assert_eq!(heap_sizing(true), (32 << 20, 16 << 20));
+    }
+
+    #[test]
+    fn kind_place_maps_all_heaps_to_unified_pool_on_uma() {
+        assert_eq!(Kind::Card.place(false), crate::hostmem::Place::Card);
+        assert_eq!(Kind::Upload.place(false), crate::hostmem::Place::Pc);
+        assert_eq!(Kind::ReadBack.place(false), crate::hostmem::Place::Pc);
+        assert_eq!(Kind::Shared.place(false), crate::hostmem::Place::Pc);
+
+        for kind in [Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared] {
+            assert_eq!(kind.place(true), crate::hostmem::Place::Card);
+        }
+    }
 }

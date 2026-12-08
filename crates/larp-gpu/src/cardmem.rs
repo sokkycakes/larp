@@ -149,6 +149,50 @@ struct Look {
 
 static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
 
+/// Computes `(budget, used)` for a unified memory architecture (UMA) pool.
+///
+/// Handles both:
+/// - Single unified DXGI segment (`d3d_uma == true`, `shared_budget == 0`, e.g.
+///   RADV with `radv_enable_unified_heap_on_apu=true`): clamps remaining GPU
+///   headroom against physical available RAM plus any unused BIOS VRAM carve-out
+///   so CPU + GPU sharing one physical pool cannot oversubscribe past OS RAM.
+/// - Split VRAM + GTT segments on unified physical RAM (`shared_budget > 0`, e.g.
+///   ASRock BC-250 with a 512 MiB / 4 GiB / 8 GiB BIOS VRAM carve-out + Linux
+///   GTT): combines both segments into one pool and clamps the GTT free portion
+///   by `avail_phys` while preserving free headroom inside the dedicated carve-out.
+fn unified_figures(
+    own_budget: u64,
+    own_used: u64,
+    shared_budget: u64,
+    shared_used: u64,
+    avail_phys: Option<u64>,
+    dedicated_vram: u64,
+    d3d_uma: bool,
+) -> (u64, u64) {
+    if d3d_uma && shared_budget == 0 {
+        let raw_free = own_budget.saturating_sub(own_used);
+        let free = match avail_phys {
+            Some(avail) => {
+                // Any portion of the BIOS VRAM carve-out not yet consumed is
+                // outside OS-visible `avail_phys`.
+                let unused_carveout = dedicated_vram.saturating_sub(own_used);
+                raw_free.min(avail.saturating_add(unused_carveout))
+            }
+            None => raw_free,
+        };
+        return (own_used.saturating_add(free), own_used);
+    }
+    let used = own_used.saturating_add(shared_used);
+    let own_free = own_budget.saturating_sub(own_used);
+    let raw_shared_free = shared_budget.saturating_sub(shared_used);
+    let shared_free = match avail_phys {
+        Some(avail) => raw_shared_free.min(avail),
+        None => raw_shared_free,
+    };
+    let budget = used.saturating_add(own_free).saturating_add(shared_free);
+    (budget, used)
+}
+
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
 /// (and after [`HELD`] where none begins). `None`: the system reports none,
@@ -165,10 +209,25 @@ fn look() -> (Option<Figures>, u64) {
         return (l.figures, l.heaps);
     }
     let asked = ASKED.load(Relaxed);
-    l.figures = host.video_memory().map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
-        system,
-        used,
+    l.figures = host.video_memory().map(|[own_budget, own_used, shared_budget, shared_used]| {
+        let (system, used) = if host.is_uma() {
+            unified_figures(
+                own_budget,
+                own_used,
+                shared_budget,
+                shared_used,
+                crate::host::available_physical_ram(),
+                host.dedicated_video_memory(),
+                host.architecture().d3d_uma,
+            )
+        } else {
+            (own_budget, own_used)
+        };
+        Figures {
+            budget: if asked == 0 { system } else { system.min(asked) },
+            system,
+            used,
+        }
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     PLACED_SINCE.store(0, Relaxed);
@@ -254,10 +313,18 @@ pub(crate) fn may_place(bytes: u64) -> bool {
     may
 }
 
+/// Decides alias pool heap sharing from an optional explicit override, the
+/// active budget, and whether the host is UMA (where sharing avoids ~1.1 GiB of
+/// duplicated render-target/buffer memory in the unified RAM pool).
+fn share_pool_for(asked: Option<bool>, budget: Option<u64>, uma: bool) -> bool {
+    asked.unwrap_or_else(|| uma || budget.is_some_and(|b| b < SHARE_UNDER))
+}
+
 /// Whether the host copies of the title's alias pool share memory as the
-/// title's resources share pages (`crate::poolheap`): on a card whose
+/// title's resources share pages (`crate::poolheap`): always on UMA
+/// architectures (CPU and GPU share one pool), and on discrete cards whose
 /// budget is under [`SHARE_UNDER`]. Sharing saves memory and nothing else,
-/// so a card with room keeps a host copy of its own for each resource.
+/// so a discrete card with room keeps a host copy of its own for each resource.
 /// `LARP_ALIAS_SHARE=1` or `0` says it for the run, whatever the card.
 pub(crate) fn share_pool() -> bool {
     static ASKED: std::sync::LazyLock<Option<bool>> =
@@ -269,10 +336,17 @@ pub(crate) fn share_pool() -> bool {
     // By the first figures there are, and then for the run: the budget
     // moves while the title runs, and a pool laid out is not taken apart.
     static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
+    let uma = crate::host::host_if_initialized().is_some_and(|h| h.is_uma());
+    if let Some(asked) = *ASKED {
+        return asked;
+    }
+    if uma {
+        return *BY_BUDGET.get_or_init(|| true);
+    }
+    match BY_BUDGET.get() {
         Some(&share) => share,
-        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
-    })
+        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| share_pool_for(None, Some(f.budget), false))),
+    }
 }
 
 /// The budget under which the alias pool's host copies share memory
@@ -357,4 +431,101 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn bc250_512m_split_combines_vram_and_gtt_clamped_by_available_ram() {
+        // 512 MiB BIOS carve-out + 12 GiB GTT, 400 MiB VRAM used, 4.6 GiB GTT used.
+        // With 4 GiB OS RAM still available, effective free = 112 MiB + min(7.4 GiB, 4 GiB).
+        let (budget, used) = unified_figures(
+            512 * MIB,
+            400 * MIB,
+            12 * GIB,
+            4_710 * MIB,
+            Some(4 * GIB),
+            512 * MIB,
+            false,
+        );
+        assert_eq!(used, 400 * MIB + 4_710 * MIB);
+        assert_eq!(budget, used + 112 * MIB + 4 * GIB);
+    }
+
+    #[test]
+    fn bc250_512m_split_handles_oversubscribed_carveout() {
+        // 512 MiB carve-out exceeded (600 MiB reported in LOCAL), 6 GiB used in GTT, 2 GiB free RAM.
+        let (budget, used) = unified_figures(
+            512 * MIB,
+            600 * MIB,
+            12 * GIB,
+            6 * GIB,
+            Some(2 * GIB),
+            512 * MIB,
+            false,
+        );
+        assert_eq!(used, 600 * MIB + 6 * GIB);
+        assert_eq!(budget, used + 2 * GIB);
+    }
+
+    #[test]
+    fn bc250_8g_fixed_split_preserves_unused_carveout_headroom() {
+        // 8 GiB fixed VRAM carve-out (4 GiB used, 4 GiB still free inside carve-out)
+        // + 4 GiB GTT (0 used) + 2 GiB OS RAM available -> 6 GiB free headroom.
+        let (budget, used) = unified_figures(
+            8 * GIB,
+            4 * GIB,
+            4 * GIB,
+            0,
+            Some(2 * GIB),
+            8 * GIB,
+            false,
+        );
+        assert_eq!(used, 4 * GIB);
+        assert_eq!(budget, 10 * GIB);
+    }
+
+    #[test]
+    fn radv_unified_heap_clamps_by_available_ram_plus_unused_carveout() {
+        // RADV unified heap: d3d_uma=true, NON_LOCAL=0, LOCAL budget 15.5 GiB, 5 GiB used, 4 GiB free RAM.
+        let (budget, used) = unified_figures(
+            15_872 * MIB,
+            5 * GIB,
+            0,
+            0,
+            Some(4 * GIB),
+            512 * MIB,
+            true,
+        );
+        assert_eq!(used, 5 * GIB);
+        assert_eq!(budget, 9 * GIB);
+
+        // Unknown available RAM falls back cleanly to raw DXGI budget.
+        let (fallback_budget, fallback_used) = unified_figures(
+            15_872 * MIB,
+            5 * GIB,
+            0,
+            0,
+            None,
+            512 * MIB,
+            true,
+        );
+        assert_eq!(fallback_used, 5 * GIB);
+        assert_eq!(fallback_budget, 15_872 * MIB);
+    }
+
+    #[test]
+    fn share_pool_is_always_enabled_on_uma_unless_overridden() {
+        assert!(share_pool_for(None, Some(15 * GIB), true));
+        assert!(share_pool_for(None, None, true));
+        assert!(!share_pool_for(Some(false), Some(15 * GIB), true));
+        assert!(!share_pool_for(None, Some(15 * GIB), false));
+        assert!(share_pool_for(None, Some(8 * GIB), false));
+        assert!(share_pool_for(Some(true), Some(24 * GIB), false));
+    }
 }

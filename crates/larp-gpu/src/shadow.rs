@@ -294,6 +294,12 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     let host = host()?;
+    // On UMA architectures (e.g. ASRock BC-250 unified GDDR6), the L0 shared
+    // buffer already resides in unified GPU-speed memory; allocating a second
+    // DEFAULT twin + staging buffer doubles memory consumption for no gain.
+    if host.is_uma() {
+        return None;
+    }
     if !host.card_ready() {
         return None;
     }
@@ -404,6 +410,11 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 /// window, if it is to be there ([`WINDOW_MAPPED_MOST`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
+    // On UMA, L0 write-back shared buffers already sit in unified memory without
+    // write-combined CPU read penalties or tiny BIOS VRAM carve-out pressure.
+    if host.is_uma() {
+        return None;
+    }
     let room = crate::cardmem::may_place(size);
     if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
         if room {
@@ -1605,8 +1616,10 @@ pub(crate) fn let_go_idle() {
             return;
         }
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        let uma = crate::host::host_if_initialized().is_some_and(|h| h.is_uma());
         // With the card's memory at its target, a window whose copy is in
-        // it goes after the shortest wait, whatever the PC's memory says.
+        // it (or any loose window on UMA, where L0 shares the same pool)
+        // goes after the shortest wait, whatever the PC's memory says.
         let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
         let vram_idle_ms = if vram_tight { idle_ms.min(2_000) } else { idle_ms };
         let idle: Vec<(u64, u64)> = map
@@ -1614,7 +1627,7 @@ pub(crate) fn let_go_idle() {
             .filter(|(_, s)| {
                 // A window of memory the GPU owns holds its bytes alone:
                 // kept.
-                let limit_ms = if s.mapped || s.card.is_some() { vram_idle_ms } else { idle_ms };
+                let limit_ms = if uma || s.mapped || s.card.is_some() { vram_idle_ms } else { idle_ms };
                 !s.owned
                     && Arc::strong_count(s) == 1
                     && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)

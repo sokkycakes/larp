@@ -65,6 +65,59 @@ thread_local! {
     static TARGET_VIEWS: std::cell::OnceCell<TargetViews> = const { std::cell::OnceCell::new() };
 }
 
+/// Memory architecture of the host GPU, determined once at device creation.
+///
+/// Unified memory architectures (APUs and consoles-turned-PC boards such as the
+/// ASRock BC-250 / Cyan Skillfish, where CPU and GPU share one physical GDDR6
+/// pool) do not benefit from discrete-GPU memory doubling (staging + `DEFAULT`
+/// twins or write-combined `GPU_UPLOAD` copies) and must budget CPU + GPU
+/// allocations against the same pool.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Architecture {
+    /// `D3D12_FEATURE_DATA_ARCHITECTURE::UMA` reported by the D3D12 runtime.
+    pub(crate) d3d_uma: bool,
+    /// `D3D12_FEATURE_DATA_ARCHITECTURE::CacheCoherentUMA` reported by the runtime.
+    pub(crate) cache_coherent_uma: bool,
+    /// AMD Cyan Skillfish / ASRock BC-250 (`1002:13fe`, `1002:13fc`): physically
+    /// unified 16 GB GDDR6 APU, even when BIOS VRAM carve-out + RADV split
+    /// heaps cause vkd3d-proton to report `d3d_uma = false`.
+    pub(crate) bc250: bool,
+    /// Effective unified memory architecture (either runtime-reported UMA or a
+    /// known unified-memory APU such as the ASRock BC-250).
+    pub(crate) uma: bool,
+}
+
+/// AMD vendor ID (`DXGI_ADAPTER_DESC1::VendorId`).
+const VENDOR_AMD: u32 = 0x1002;
+/// PCI Device IDs for AMD Cyan Skillfish (ASRock BC-250 `0x13fe`, Oberon `0x13fc`).
+const DEVICE_CYAN_SKILLFISH_BC250: u32 = 0x13fe;
+const DEVICE_CYAN_SKILLFISH_OBERON: u32 = 0x13fc;
+
+/// Classifies the host GPU memory architecture from D3D12 feature flags and
+/// DXGI PCI identifiers.
+pub(crate) const fn detect_architecture(
+    d3d_uma: bool,
+    cache_coherent_uma: bool,
+    vendor_id: u32,
+    device_id: u32,
+) -> Architecture {
+    let bc250 = vendor_id == VENDOR_AMD
+        && matches!(device_id, DEVICE_CYAN_SKILLFISH_BC250 | DEVICE_CYAN_SKILLFISH_OBERON);
+    Architecture {
+        d3d_uma,
+        cache_coherent_uma,
+        bc250,
+        uma: d3d_uma || bc250,
+    }
+}
+
+/// Physical GPU-accessible memory reported by the adapter descriptor: on UMA
+/// the dedicated carve-out and shared system pool are the same physical RAM,
+/// whereas on discrete GPUs only dedicated video memory is local VRAM.
+pub(crate) const fn adapter_memory_for(dedicated: u64, shared: u64, uma: bool) -> u64 {
+    if uma { dedicated.saturating_add(shared) } else { dedicated }
+}
+
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
     /// The host queues, by `crate::queues::GRAPHICS` and `COMPUTE`.
@@ -122,6 +175,8 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    /// Host GPU memory architecture (UMA / CacheCoherentUMA / BC-250).
+    arch: Architecture,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -1237,6 +1292,62 @@ mod host_ram_floor_tests {
         assert!(host_ram_ok_for(None, 768));
         assert!(host_ram_ok_for(Some(0), 0));
         assert!(host_ram_ok_for(None, 0));
+    }
+}
+
+#[cfg(test)]
+mod architecture_tests {
+    use super::*;
+
+    #[test]
+    fn discrete_gpus_are_not_uma() {
+        let nv = detect_architecture(false, false, 0x10de, 0x2684);
+        assert!(!nv.uma && !nv.bc250 && !nv.d3d_uma && !nv.cache_coherent_uma);
+
+        let amd = detect_architecture(false, false, 0x1002, 0x744c);
+        assert!(!amd.uma && !amd.bc250 && !amd.d3d_uma);
+    }
+
+    #[test]
+    fn d3d12_reported_uma_is_detected() {
+        let apu = detect_architecture(true, true, 0x1002, 0x163f);
+        assert!(apu.uma);
+        assert!(apu.d3d_uma);
+        assert!(apu.cache_coherent_uma);
+        assert!(!apu.bc250);
+    }
+
+    #[test]
+    fn bc250_is_detected_as_uma_even_when_radv_splits_heaps() {
+        // ASRock BC-250 (Cyan Skillfish 1002:13fe) with 512 MiB BIOS carve-out
+        // where vkd3d-proton reports D3D12 UMA = false due to split VRAM/GTT heaps.
+        let split = detect_architecture(false, false, 0x1002, 0x13fe);
+        assert!(split.uma);
+        assert!(split.bc250);
+        assert!(!split.d3d_uma);
+
+        // With radv_enable_unified_heap_on_apu=true, both flags are true.
+        let unified = detect_architecture(true, true, 0x1002, 0x13fe);
+        assert!(unified.uma);
+        assert!(unified.bc250);
+        assert!(unified.d3d_uma);
+        assert!(unified.cache_coherent_uma);
+
+        // Oberon 1002:13fc is the same unified GDDR6 silicon.
+        let oberon = detect_architecture(false, false, 0x1002, 0x13fc);
+        assert!(oberon.uma && oberon.bc250);
+
+        // Non-AMD vendor with device ID 0x13fe is not a BC-250.
+        let other = detect_architecture(false, false, 0x10de, 0x13fe);
+        assert!(!other.uma && !other.bc250);
+    }
+
+    #[test]
+    fn adapter_memory_combines_carveout_and_shared_only_on_uma() {
+        let dedicated = 512u64 << 20;
+        let shared = 15_360u64 << 20;
+        assert_eq!(adapter_memory_for(dedicated, shared, true), dedicated + shared);
+        assert_eq!(adapter_memory_for(dedicated, shared, false), dedicated);
     }
 }
 
@@ -3209,6 +3320,30 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        let mut d3d_arch = D3D12_FEATURE_DATA_ARCHITECTURE::default();
+        let arch_ok = device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_ARCHITECTURE,
+                (&raw mut d3d_arch).cast(),
+                size_of_val(&d3d_arch) as u32,
+            )
+            .is_ok();
+        let adapter_desc = adapter.as_ref().and_then(|a| a.GetDesc1().ok());
+        let arch = detect_architecture(
+            arch_ok && d3d_arch.UMA.as_bool(),
+            arch_ok && d3d_arch.CacheCoherentUMA.as_bool(),
+            adapter_desc.as_ref().map_or(0, |d| d.VendorId),
+            adapter_desc.as_ref().map_or(0, |d| d.DeviceId),
+        );
+        tracing::info!(
+            uma = arch.uma,
+            d3d_uma = arch.d3d_uma,
+            cache_coherent_uma = arch.cache_coherent_uma,
+            bc250 = arch.bc250,
+            dedicated_mb = adapter_desc.as_ref().map_or(0, |d| (d.DedicatedVideoMemory as u64) >> 20),
+            shared_mb = adapter_desc.as_ref().map_or(0, |d| (d.SharedSystemMemory as u64) >> 20),
+            "host device: memory architecture"
+        );
         if native {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
@@ -3236,6 +3371,7 @@ fn create() -> windows::core::Result<Host> {
             presenter: Mutex::new(None),
             pix_queue_events: [Mutex::default(), Mutex::default()],
             adapter,
+            arch,
         })
     }
 }
@@ -8924,17 +9060,27 @@ impl Host {
 
     /// Whether the host has what copies in the card's memory need (three
     /// lists and the compare); made at the first ask. A copy goes to the
-    /// card's memory only if it has.
+    /// card's memory only if it has. Always false on UMA architectures, where
+    /// L0 shared buffers already reside in the unified memory pool so keeping a
+    /// second `DEFAULT` card twin + staging buffer only doubles memory usage.
     pub(crate) fn card_ready(&self) -> bool {
         static READY: OnceLock<bool> = OnceLock::new();
-        *READY.get_or_init(|| match self.make_card_work() {
-            Ok(work) => {
-                *CARD_WORK.lock().unwrap_or_else(|e| e.into_inner()) = Some(work);
-                true
+        *READY.get_or_init(|| {
+            if self.is_uma() {
+                tracing::info!(
+                    "copies in the card's memory: skipped on UMA (L0 shared buffers already reside in unified memory)"
+                );
+                return false;
             }
-            Err(e) => {
-                tracing::warn!(error = %e, "copies in the card's memory: off; the compare pass could not be made");
-                false
+            match self.make_card_work() {
+                Ok(work) => {
+                    *CARD_WORK.lock().unwrap_or_else(|e| e.into_inner()) = Some(work);
+                    true
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "copies in the card's memory: off; the compare pass could not be made");
+                    false
+                }
             }
         })
     }
@@ -17573,14 +17719,50 @@ impl Host {
         Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
     }
 
-    /// The host adapter's dedicated video memory in bytes (its physical
-    /// size), or 0 where it cannot be asked. Unlike [`Self::video_memory`]'s
-    /// budget this does not move with other processes or `--card-budget`.
+    /// The host adapter's physical GPU-accessible memory in bytes, or 0 where
+    /// it cannot be asked. On UMA architectures (`Self::is_uma`) this sums the
+    /// dedicated carve-out and shared system pool because both back the same
+    /// unified RAM (e.g. a 512 MiB BIOS carve-out + 15.5 GiB GTT on an ASRock
+    /// BC-250); on discrete GPUs this is dedicated VRAM only. Unlike
+    /// [`Self::video_memory`]'s budget this does not move with other processes
+    /// or `--card-budget`.
     pub(crate) fn adapter_memory(&self) -> u64 {
         self.adapter
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .map_or(0, |d| adapter_memory_for(d.DedicatedVideoMemory as u64, d.SharedSystemMemory as u64, self.is_uma()))
+    }
+
+    /// Raw `DXGI_ADAPTER_DESC1::DedicatedVideoMemory` in bytes (the BIOS VRAM
+    /// carve-out on an APU, or physical VRAM on a discrete GPU).
+    pub(crate) fn dedicated_video_memory(&self) -> u64 {
+        self.adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
             .map_or(0, |d| d.DedicatedVideoMemory as u64)
+    }
+
+    /// Host GPU memory architecture detected at device creation.
+    pub(crate) fn architecture(&self) -> Architecture {
+        self.arch
+    }
+
+    /// Whether the host GPU shares a unified physical memory pool with the CPU
+    /// (D3D12 `UMA` or a known unified-memory APU such as the ASRock BC-250).
+    pub(crate) fn is_uma(&self) -> bool {
+        self.arch.uma
+    }
+
+    /// Whether the host D3D12 runtime reports cache-coherent UMA.
+    #[allow(dead_code)]
+    pub(crate) fn is_cache_coherent_uma(&self) -> bool {
+        self.arch.cache_coherent_uma
+    }
+
+    /// Whether the host GPU is an AMD Cyan Skillfish / ASRock BC-250 APU.
+    #[allow(dead_code)]
+    pub(crate) fn is_bc250(&self) -> bool {
+        self.arch.bc250
     }
 
     /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).
@@ -17811,6 +17993,15 @@ impl Host {
         }
         static KIND: OnceLock<Option<Kind>> = OnceLock::new();
         let kind = (*KIND.get_or_init(|| {
+            if self.is_uma() {
+                tracing::info!(
+                    supported = false,
+                    way = "UMA L0",
+                    "card memory the CPU maps: skipped on UMA (L0 write-back shared and pooled upload heaps already reside in unified memory)"
+                );
+                crate::nvapi::note_status("skipped on UMA (unified L0 memory)");
+                return None;
+            }
             let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
             // SAFETY: a plain query into a struct of its size.
             let asked = unsafe {

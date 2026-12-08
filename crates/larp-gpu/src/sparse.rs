@@ -197,8 +197,16 @@ static REFUSED: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static MAPS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static UNMAPS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 
+/// Default for `LARP_WINE_NO_SPARSE`: disable sparse buffers under Wine to work
+/// around the NVIDIA Linux kernel `gpu_vaspace.c` crash, except on AMD UMA
+/// (RADV / `amdgpu`, e.g. ASRock BC-250) where whole-buffer fallback would pin
+/// hundreds of MiB of the shared 16 GB GDDR6 pool unnecessarily.
+const fn wine_no_sparse_default(on_wine: bool, is_amd_uma: bool) -> bool {
+    on_wine && !is_amd_uma
+}
+
 /// The device's tiled resources tier (0 where it is not known).
-fn tier(device: &ID3D12Device) -> i32 {
+fn tier(device: &ID3D12Device, is_amd_uma: bool) -> i32 {
     let known = TIER.load(Ordering::Relaxed);
     if known >= 0 {
         return known;
@@ -213,15 +221,15 @@ fn tier(device: &ID3D12Device) -> i32 {
     // capture: a replay builds the structures again in buffers it maps itself, and one of a
     // capture with reserved buffers stopped the card in a structure build (NVIDIA Nsight
     // Graphics 2026.4 under Proton; whether the mappings are why is not shown).
-    // `LARP_WINE_NO_SPARSE` (on by default under Wine; `=0` turns it off): no reserved
-    // buffers. A session on an RTX 5070 Ti (driver 620.73, Proton + vkd3d) ended with the
-    // whole PC down, the kernel saying `intermapRegisterDmaMapping: Failed to insert new
+    // `LARP_WINE_NO_SPARSE` (on by default under Wine on non-AMD-UMA hosts; `=0` turns it off):
+    // no reserved buffers. A session on an RTX 5070 Ti (driver 620.73, Proton + vkd3d) ended with
+    // the whole PC down, the kernel saying `intermapRegisterDmaMapping: Failed to insert new
     // mapping node` and `gpu_vaspace.c:1846/4155` asserts: the GPU virtual address space
     // map/unmap paths that vkd3d's sparse binding (UpdateTileMappings -> vkQueueBindSparse)
     // drives at every chunk map/unmap. Whole buffers take no such path.
     let no_sparse = match std::env::var("LARP_WINE_NO_SPARSE") {
         Ok(v) => v != "0",
-        Err(_) => crate::host::on_wine(),
+        Err(_) => wine_no_sparse_default(crate::host::on_wine(), is_amd_uma),
     };
     if tier >= D3D12_TILED_RESOURCES_TIER_1.0 && no_sparse {
         tracing::warn!(
@@ -298,7 +306,7 @@ impl Sparse {
     /// whole.
     pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<Arc<Sparse>> {
         let host = crate::host::host()?;
-        if tier(&host.device) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
+        if tier(&host.device, host.is_amd() && host.is_uma()) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
             return None;
         }
         let width = round_up_to_chunk(size, chunk)?;
@@ -628,7 +636,18 @@ pub(crate) fn counts(class: Class) -> Counts {
 
 #[cfg(test)]
 mod span_tests {
-    use super::{round_up_to_chunk, span_chunks};
+    use super::{round_up_to_chunk, span_chunks, wine_no_sparse_default};
+
+    #[test]
+    fn wine_no_sparse_default_keeps_sparse_on_amd_uma() {
+        // Native Windows: sparse enabled regardless of GPU.
+        assert!(!wine_no_sparse_default(false, false));
+        assert!(!wine_no_sparse_default(false, true));
+        // Wine/Proton on discrete NVIDIA/AMD: disabled by default (NVIDIA VA crash workaround).
+        assert!(wine_no_sparse_default(true, false));
+        // Wine/Proton on AMD UMA (e.g. ASRock BC-250 / RADV): sparse kept enabled to save unified RAM.
+        assert!(!wine_no_sparse_default(true, true));
+    }
 
     #[test]
     fn rounds_nonempty_width_without_overflow() {
